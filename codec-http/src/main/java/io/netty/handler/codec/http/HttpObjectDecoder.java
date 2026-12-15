@@ -25,6 +25,7 @@ import io.netty.handler.codec.PrematureChannelClosureException;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.util.ByteProcessor;
 import io.netty.util.internal.AppendableCharSequence;
+import io.netty.util.internal.StringUtil;
 import io.netty.util.internal.SystemPropertyUtil;
 import io.netty.util.internal.ThrowableUtil;
 
@@ -971,16 +972,42 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
     protected abstract HttpMessage createInvalidMessage();
 
     private static int getChunkSize(String hex) {
-        hex = hex.trim();
-        for (int i = 0; i < hex.length(); i ++) {
-            char c = hex.charAt(i);
-            if (c == ';' || Character.isWhitespace(c) || Character.isISOControl(c)) {
-                hex = hex.substring(0, i);
-                break;
+        final int length = hex.length();
+        if (length == 0) { // Empty case - not allowed
+            throw new NumberFormatException("Empty chunk size");
+        }
+        long result = 0;
+        for (int i = 0; i < length; i++) {
+            final int digit = StringUtil.decodeHexNibble(hex.charAt(i));
+            if (digit == -1) {
+                // Uncommon path:
+                // We must either hit the chunk header line (implicit CRLF from the header line parser),
+                // or a ';' character for chunk-extensions, or the "bad whitespace" allowed to precede ';'.
+                char c = hex.charAt(i);
+                int j = 0;
+                while (c == HttpConstants.SP || c == HttpConstants.HT) { // Skip BWS
+                    int index = i + (++j);
+                    if (index >= length) {
+                        throw new NumberFormatException("Invalid chunk size; expected extensions");
+                    }
+                    c = hex.charAt(index);
+                }
+                if (c == ';') {
+                    if (i == 0) { // Empty case - not allowed
+                        throw new NumberFormatException("Empty chunk size");
+                    }
+                    return (int) result;
+                }
+                // non-hex char fail-fast path
+                throw new NumberFormatException("Invalid character in chunk size");
+            }
+            result *= 16;
+            result += digit;
+            if (result > Integer.MAX_VALUE) {
+                throw new NumberFormatException("Chunk size overflow: " + result);
             }
         }
-
-        return Integer.parseInt(hex, 16);
+        return (int) result;
     }
 
     private String[] splitInitialLine(AppendableCharSequence sb) {
