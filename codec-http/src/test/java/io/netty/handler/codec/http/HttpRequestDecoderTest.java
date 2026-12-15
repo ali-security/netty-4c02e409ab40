@@ -682,6 +682,17 @@ public class HttpRequestDecoderTest {
     }
 
     @Test
+    public void testMultipleContentLengthHeadersHttp10() {
+        for (String version : new String[] { "HTTP/1.0", "HTTP/0.9" }) {
+            String requestStr = "PUT /some/path " + version + "\r\n" +
+                    "Content-Length: 1\r\n" +
+                    "Content-Length: 2\r\n\r\n" +
+                    "ab";
+            testInvalidHeaders0(requestStr);
+        }
+    }
+
+    @Test
     public void testMultipleContentLengthHeaders() {
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
                 "Content-Length: 1\r\n" +

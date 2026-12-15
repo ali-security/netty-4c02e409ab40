@@ -747,7 +747,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
             //   duplicated field-values with a single valid Content-Length field
             //   containing that decimal value prior to determining the message body
             //   length or forwarding the message.
-            if (contentLengthValuesCount > 1 && message.protocolVersion() == HttpVersion.HTTP_1_1) {
+            if (contentLengthValuesCount > 1) {
                 throw new IllegalArgumentException("Multiple Content-Length headers found");
             }
             contentLength = Long.parseLong(values.get(0));
