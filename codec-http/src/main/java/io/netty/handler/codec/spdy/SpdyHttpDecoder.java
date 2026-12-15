@@ -32,12 +32,15 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.spdy.SpdyHttpHeaders.Names;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.collection.IntObjectHashMap;
+import io.netty.util.collection.IntObjectMap;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.*;
+import static io.netty.util.internal.ObjectUtil.checkPositive;
 
 /**
  * Decodes {@link SpdySynStreamFrame}s, {@link SpdySynReplyFrame}s,
@@ -45,10 +48,14 @@ import static io.netty.handler.codec.spdy.SpdyHeaders.HttpNames.*;
  */
 public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
+    // Same default as SpdyFrameCodec's maxHeaderSize.
+    private static final int DEFAULT_MAX_HEADER_SIZE = 16384;
     private final boolean validateHeaders;
     private final int spdyVersion;
+    private final int maxHeaderSize;
     private final int maxContentLength;
     private final Map<Integer, FullHttpMessage> messageMap;
+    private final IntObjectMap<Long> headerSizeMap = new IntObjectHashMap<Long>();
 
     /**
      * Creates a new instance.
@@ -100,14 +107,33 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
      */
     protected SpdyHttpDecoder(SpdyVersion version, int maxContentLength, Map<Integer,
             FullHttpMessage> messageMap, boolean validateHeaders) {
+        this(version, DEFAULT_MAX_HEADER_SIZE, maxContentLength, messageMap, validateHeaders);
+    }
+
+    /**
+     * Creates a new instance with the specified parameters.
+     *
+     * @param version the protocol version
+     * @param maxHeaderSize the maximum length of all headers.  If the sum of the length of each
+     *        header exceeds this value, a {@link TooLongFrameException} will be raised.
+     * @param maxContentLength the maximum length of the message content.
+     *        If the length of the message content exceeds this value,
+     *        a {@link TooLongFrameException} will be raised.
+     * @param messageMap the {@link Map} used to hold partially received messages.
+     * @param validateHeaders {@code true} if http headers should be validated
+     */
+    SpdyHttpDecoder(SpdyVersion version, int maxHeaderSize, int maxContentLength, Map<Integer,
+            FullHttpMessage> messageMap, boolean validateHeaders) {
         if (version == null) {
             throw new NullPointerException("version");
         }
+        checkPositive(maxHeaderSize, "maxHeaderSize");
         if (maxContentLength <= 0) {
             throw new IllegalArgumentException(
                     "maxContentLength must be a positive integer: " + maxContentLength);
         }
         spdyVersion = version.getVersion();
+        this.maxHeaderSize = maxHeaderSize;
         this.maxContentLength = maxContentLength;
         this.messageMap = messageMap;
         this.validateHeaders = validateHeaders;
@@ -131,6 +157,7 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
             ReferenceCountUtil.safeRelease(entry.getValue());
         }
         messageMap.clear();
+        headerSizeMap.clear();
     }
 
     protected FullHttpMessage putMessage(int streamId, FullHttpMessage message) {
@@ -142,6 +169,7 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
     }
 
     protected FullHttpMessage removeMessage(int streamId) {
+        headerSizeMap.remove(streamId);
         return messageMap.remove(streamId);
     }
 
@@ -351,8 +379,30 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
 
             // Ignore trailers in a truncated HEADERS frame.
             if (!spdyHeadersFrame.isTruncated()) {
-                for (Map.Entry<CharSequence, CharSequence> e: spdyHeadersFrame.headers()) {
-                    fullHttpMessage.headers().add(e.getKey(), e.getValue());
+                Long oldHeaderSize = headerSizeMap.get(streamId);
+                long headerSize = oldHeaderSize == null ? 0 : oldHeaderSize;
+
+                boolean addHeaderSize = true;
+                try {
+                    for (Map.Entry<CharSequence, CharSequence> e : spdyHeadersFrame.headers()) {
+                        long entrySize = headerEntrySize(e.getKey(), e.getValue());
+                        if (headerSize > maxHeaderSize - entrySize) {
+                            FullHttpMessage removed = removeMessage(streamId);
+                            if (removed != null && removed != fullHttpMessage) {
+                                removed.release();
+                            }
+                            fullHttpMessage.release();
+                            addHeaderSize = false;
+                            throw new TooLongFrameException(
+                                "HTTP header size exceeded " + maxHeaderSize + " bytes.");
+                        }
+                        headerSize += entrySize;
+                        fullHttpMessage.headers().add(e.getKey(), e.getValue());
+                    }
+                } finally {
+                    if (addHeaderSize) {
+                        headerSizeMap.put(streamId, Long.valueOf(headerSize));
+                    }
                 }
             }
 
@@ -364,7 +414,6 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                 }
                 out.add(fullHttpMessage);
             }
-
         } else if (msg instanceof SpdyDataFrame) {
 
             SpdyDataFrame spdyDataFrame = (SpdyDataFrame) msg;
@@ -409,6 +458,11 @@ public class SpdyHttpDecoder extends MessageToMessageDecoder<SpdyFrame> {
                 removed.release();
             }
         }
+    }
+
+    private static long headerEntrySize(CharSequence name, CharSequence value) {
+        // Account for the ": " separator between name and value on the wire.
+        return (long) name.length() + value.length() + 2;
     }
 
     private static FullHttpRequest createHttpRequest(SpdyHeadersFrame requestFrame, ByteBufAllocator alloc)
