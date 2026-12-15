@@ -15,7 +15,9 @@
  */
 package io.netty.handler.codec.http;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.internal.StringUtil;
 import org.junit.Before;
@@ -205,6 +207,37 @@ public class HttpServerKeepAliveHandlerTest {
         }
         ReferenceCountUtil.release(response);
         assertFalse(channel.finishAndReleaseAll());
+    }
+
+    @Test
+    public void testConnectionClosedWhenBothTransferEncodingAndContentLengthRfc7230() {
+        EmbeddedChannel ch = new EmbeddedChannel(
+                new HttpRequestDecoder(false),
+                new HttpServerKeepAliveHandler());
+
+        String requestStr = "POST / HTTP/1.1\r\n" +
+                "Host: example.com\r\n" +
+                "Content-Length: 5\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n\r\n";
+
+        assertTrue(ch.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        HttpRequest request = ch.readInbound();
+        assertFalse(HttpUtil.isKeepAlive(request));
+        LastHttpContent content = ch.readInbound();
+        ReferenceCountUtil.release(content);
+
+        FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+        setContentLength(response, 0);
+
+        ch.writeAndFlush(response);
+        HttpResponse writtenResponse = ch.readOutbound();
+
+        assertFalse(isKeepAlive(writtenResponse));
+        assertFalse(ch.isOpen());
+        ReferenceCountUtil.release(writtenResponse);
+        assertFalse(ch.finishAndReleaseAll());
     }
 
     private void setupMessageLength(HttpResponse response) {
