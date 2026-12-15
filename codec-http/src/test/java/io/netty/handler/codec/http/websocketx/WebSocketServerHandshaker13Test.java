@@ -33,7 +33,12 @@ import org.junit.Test;
 
 import static io.netty.handler.codec.http.HttpVersion.*;
 
-public class WebSocketServerHandshaker13Test {
+public class WebSocketServerHandshaker13Test extends WebSocketServerHandshakerTest {
+
+    @Override
+    protected WebSocketServerHandshaker newHandshaker(String webSocketURL, String subprotocols) {
+        return new WebSocketServerHandshaker13(webSocketURL, subprotocols, false, Integer.MAX_VALUE);
+    }
 
     @Test
     public void testPerformOpeningHandshake() {
