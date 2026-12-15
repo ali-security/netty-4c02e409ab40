@@ -1,0 +1,98 @@
+# Sealed build of netty-codec-http. Upstream netty 4.1.31.Final has no GitHub
+# Actions CI: it builds and tests through docker/docker-compose.yaml
+# (`./mvnw clean install`, JDK 8, optional -Pleak). This workflow replays that
+# with the project's own Maven wrapper on JDK 8, scoped to the codec-http
+# module (the published artifact) and the codec module it builds on.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full codec + codec-http suites"
+        required: false
+        default: ""
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Static-analysis / lint gates only (they never execute code): checkstyle,
+      # enforcer, animal-sniffer, forbiddenapis, xml validation, javadoc.
+      MVN_GATES: >-
+        -Dcheckstyle.skip=true -Denforcer.skip=true -Danimal.sniffer.skip=true
+        -Dforbiddenapis.skip=true -Dxml.skip=true -Dmaven.javadoc.skip=true
+        -Dgpg.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Build netty-codec-http and the modules it depends on
+        shell: bash
+        run: |
+          java -version
+          ./mvnw -B -V -e install -pl dev-tools,codec-http -am -DskipTests $MVN_GATES
+
+      - name: Upload netty-codec-http jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-http-jar
+          path: |
+            codec-http/target/netty-codec-http-*.jar
+            !codec-http/target/netty-codec-http-*-sources.jar
+            !codec-http/target/netty-codec-http-*-tests.jar
+            !codec-http/target/netty-codec-http-*-javadoc.jar
+          if-no-files-found: error
+
+      - name: Test codec and codec-http (paranoid leak detection, as upstream test-leak)
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TEST_SEL="-Dtest=${{ inputs.test-filter }} -DfailIfNoTests=false"
+          else
+            TEST_SEL=""
+          fi
+          ./mvnw -B -e -Pleak test -pl codec,codec-http $TEST_SEL $MVN_GATES \
+            -Dio.netty.testsuite.badHost=netty.io 2>&1 | tee /tmp/test.log
+          if grep -q 'LEAK:' /tmp/test.log || grep -rqs 'LEAK:' codec/target/surefire-reports codec-http/target/surefire-reports; then
+            echo "Leak detected, please inspect build log"
+            exit 1
+          fi
+          echo "No Leak detected"
+
+      - name: Test summary and skipped-test report
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          grand = [0, 0, 0, 0]
+          skipped = []
+          for mod in ("codec", "codec-http"):
+              t = [0, 0, 0, 0]
+              for f in sorted(glob.glob(mod + "/target/surefire-reports/TEST-*.xml")):
+                  r = ET.parse(f).getroot()
+                  for i, k in enumerate(("tests", "failures", "errors", "skipped")):
+                      t[i] += int(r.get(k, 0))
+                  for tc in r.iter("testcase"):
+                      s = tc.find("skipped")
+                      if s is not None:
+                          reason = (s.get("message") or "").strip() or "@Ignore / assumption not met (no message)"
+                          skipped.append("%s#%s: %s" % (tc.get("classname"), tc.get("name"), reason))
+              grand = [a + b for a, b in zip(grand, t)]
+              print("MODULE %-12s Tests run: %d, Failures: %d, Errors: %d, Skipped: %d, Passed: %d"
+                    % (mod, t[0], t[1], t[2], t[3], t[0] - t[1] - t[2] - t[3]))
+          print("SKIPPED TESTS (%d):" % len(skipped))
+          for s in skipped:
+              print("  SKIPPED " + s)
+          print("TOTAL Tests run: %d, Failures: %d, Errors: %d, Skipped: %d, Passed: %d"
+                % (grand[0], grand[1], grand[2], grand[3], grand[0] - grand[1] - grand[2] - grand[3]))
+          EOF
