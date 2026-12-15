@@ -26,6 +26,7 @@ import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpConstants;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
@@ -52,6 +53,25 @@ import static org.junit.Assert.fail;
 public class HttpPostRequestDecoderTest {
 
     // https://github.com/netty/netty/issues/8575
+    @Test
+    public void testMultipartDecoderRejectsMissingOrEmptyContentType() {
+        for (String contentType : new String[] { null, "" }) {
+            FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload",
+                    Unpooled.copiedBuffer("x", CharsetUtil.US_ASCII));
+            if (contentType != null) {
+                req.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
+            }
+            try {
+                new HttpPostMultipartRequestDecoder(req);
+                fail("Expected ErrorDataDecoderException for Content-Type " + contentType);
+            } catch (HttpPostRequestDecoder.ErrorDataDecoderException expected) {
+                // expected
+            } finally {
+                assertTrue(req.release());
+            }
+        }
+    }
+
     @Test
     public void testMultipartRequest() throws Exception {
         String BOUNDARY = "01f136d9282f";
@@ -479,7 +499,14 @@ public class HttpPostRequestDecoderTest {
         }
         // Create decoder instance to test without any exception.
         final HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(inMemoryFactory, req);
-        assertFalse(decoder.getBodyHttpDatas().isEmpty());
+        assertEquals(1, decoder.getBodyHttpDatas().size());
+        while (decoder.hasNext()) {
+            InterfaceHttpData data = decoder.next();
+            assertTrue(data instanceof FileUpload);
+            FileUpload upload = (FileUpload) data;
+            assertEquals("tmp-0.txt", upload.getFilename());
+            assertEquals(HttpPostBodyUtil.DEFAULT_BINARY_CONTENT_TYPE, upload.getContentType());
+        }
         decoder.destroy();
     }
 
@@ -699,32 +726,35 @@ public class HttpPostRequestDecoderTest {
 
     // https://github.com/netty/netty/issues/7620
     @Test
-    public void testDecodeMalformedEmptyContentTypeFieldParameters() throws Exception {
-        final String boundary = "dLV9Wyq26L_-JQxk6ferf-RT153LhOO";
-        final DefaultFullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
-                                                                      "http://localhost");
-        req.headers().add(HttpHeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
-        // Force to use memory-based data.
-        final DefaultHttpDataFactory inMemoryFactory = new DefaultHttpDataFactory(false);
-        final String data = "asdf";
-        final String filename = "tmp-0.txt";
-        final String body =
-                "--" + boundary + "\r\n" +
-                "Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n" +
-                "Content-Type: \r\n" +
-                "\r\n" +
-                data + "\r\n" +
-                "--" + boundary + "--\r\n";
+    public void testDecodeMalformedContentTypeFieldParameters() throws Exception {
+        for (String contentType : new String[] { "", "foo", "mal;form=\"e/d\"" }) {
+            final String boundary = "dLV9Wyq26L_-JQxk6ferf-RT153LhOO";
+            final DefaultFullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
+                                                                          "http://localhost");
+            req.headers().add(HttpHeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
+            // Force to use memory-based data.
+            final DefaultHttpDataFactory inMemoryFactory = new DefaultHttpDataFactory(false);
+            final String data = "asdf";
+            final String filename = "tmp-0.txt";
+            final String body =
+                    "--" + boundary + "\r\n" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n" +
+                    "Content-Type: " + contentType + "\r\n" +
+                    "\r\n" +
+                    data + "\r\n" +
+                    "--" + boundary + "--\r\n";
 
-        req.content().writeBytes(body.getBytes(CharsetUtil.UTF_8.name()));
-        // Create decoder instance to test.
-        final HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(inMemoryFactory, req);
-        assertFalse(decoder.getBodyHttpDatas().isEmpty());
-        InterfaceHttpData part1 = decoder.getBodyHttpDatas().get(0);
-        assertTrue(part1 instanceof FileUpload);
-        FileUpload fileUpload = (FileUpload) part1;
-        assertEquals("tmp-0.txt", fileUpload.getFilename());
-        decoder.destroy();
+            req.content().writeBytes(body.getBytes(CharsetUtil.UTF_8.name()));
+            // Create decoder instance to test.
+            final HttpPostRequestDecoder decoder = new HttpPostRequestDecoder(inMemoryFactory, req);
+            assertFalse(decoder.getBodyHttpDatas().isEmpty());
+            InterfaceHttpData part1 = decoder.getBodyHttpDatas().get(0);
+            assertTrue(part1 instanceof FileUpload);
+            FileUpload fileUpload = (FileUpload) part1;
+            assertEquals("tmp-0.txt", fileUpload.getFilename());
+            assertEquals(HttpPostBodyUtil.DEFAULT_BINARY_CONTENT_TYPE, fileUpload.getContentType());
+            decoder.destroy();
+        }
     }
 
     @Test
@@ -952,5 +982,55 @@ public class HttpPostRequestDecoderTest {
             test.destroy();
             req.release();
         }
+    }
+
+    @Test
+    public void multipartContentTypeMustBeSanitizedIfItContainsIllegalCharacters() {
+        for (byte illegal : new byte[] { 0x00, HttpConstants.CR, 0x19, HttpConstants.DEL }) {
+            // NOTE: We cannot test with HttpConstants.LF because it's structural and
+            // simply breaks the header line into two.
+            String boundary = "861fbeab-cd20-470c-9609-d40a0f704466";
+            String content = "--" + boundary + "\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n" +
+                "Content-Type: text/pl" + ((char) illegal) + "ain\r\n" +
+                "\r\n" +
+                "x\r\n" +
+                "--" + boundary + "--\r\n";
+
+            FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload",
+                Unpooled.copiedBuffer(content, CharsetUtil.ISO_8859_1));
+            req.headers().set(HttpHeaderNames.CONTENT_TYPE, "multipart/form-data; boundary=" + boundary);
+
+            HttpPostMultipartRequestDecoder decoder = new HttpPostMultipartRequestDecoder(req);
+            try {
+                assertTrue(decoder.hasNext());
+                InterfaceHttpData data = decoder.next();
+                assertEquals(InterfaceHttpData.HttpDataType.FileUpload, data.getHttpDataType());
+                FileUpload upload = (FileUpload) data;
+                assertEquals(HttpPostBodyUtil.DEFAULT_BINARY_CONTENT_TYPE, upload.getContentType());
+            } finally {
+                decoder.destroy();
+                assertTrue(req.release());
+            }
+        }
+    }
+
+    @Test
+    public void testDecodeFullHttpRequestWithOptionalParameters() {
+        String content = "\n--861fbeab-cd20-470c-9609-d40a0f704466\r\n" +
+                "content-disposition: form-data; " +
+                "name=\"file\"; filename=\"myfile.ogg\"\r\n" +
+                "content-type: audio/ogg; codecs=opus; charset=UTF8\r\ncontent-transfer-encoding: binary\r\n" +
+                "\r\n\u0001\u0002\u0003\u0004\r\n--861fbeab-cd20-470c-9609-d40a0f704466--\r\n\",\n";
+
+        FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload",
+                Unpooled.copiedBuffer(content, CharsetUtil.US_ASCII));
+        req.headers().set("content-type", "multipart/form-data; boundary=861fbeab-cd20-470c-9609-d40a0f704466");
+        req.headers().set("content-length", content.length());
+
+        HttpPostMultipartRequestDecoder test = new HttpPostMultipartRequestDecoder(req);
+        FileUpload httpData = (FileUpload) test.getBodyHttpDatas("file").get(0);
+        assertEquals("audio/ogg", httpData.getContentType());
+        test.destroy();
     }
 }

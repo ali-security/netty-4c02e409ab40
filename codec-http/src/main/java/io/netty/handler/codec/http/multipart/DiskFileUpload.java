@@ -90,10 +90,7 @@ public class DiskFileUpload extends AbstractDiskHttpData implements FileUpload {
 
     @Override
     public void setContentType(String contentType) {
-        if (contentType == null) {
-            throw new NullPointerException("contentType");
-        }
-        this.contentType = contentType;
+        this.contentType = FileUploadUtil.validateContentTypeForMultiPart(contentType);
     }
 
     @Override

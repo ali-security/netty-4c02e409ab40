@@ -46,11 +46,102 @@ final class FileUploadUtil {
         for (int i = 0; i < length; i++) {
             char c = filename.charAt(i);
             if (c < HttpConstants.SP /*control character block*/ || c == HttpConstants.DEL ||
-                    c == HttpConstants.DOUBLE_QUOTE || c == HttpConstants.BACKSLASH) {
+                c == HttpConstants.DOUBLE_QUOTE || c == HttpConstants.BACKSLASH) {
                 throw new IllegalArgumentException(
-                        String.format("Illegal filename character 0x%02x at index %d", (int) c, i));
+                    String.format("Illegal filename character 0x%02x at index %d", (int) c, i));
             }
         }
         return filename;
+    }
+
+    /**
+     * Control characters and the DEL character are either disallowed or strongly discouraged in the
+     * {@code Content-Type}.
+     * Space and tab is allowed except for the first character, quotation and other special characters are allowed.
+     * <p>
+     * The Content-Type value MUST be structured in the form of {@code type/subtype parameters}.
+     * See <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.1">RFC 9110 §8.3.1</a>,
+     * and <a href="https://www.rfc-editor.org/info/rfc2045/#section-5.1">RFC 2045 §5.1</a>.
+     * <p>
+     * This is used for multipart <em>encoding</em>, so we refuse to emit a malformed content type.
+     *
+     * @param contentType The Content-Type header value to check.
+     * @return The valid Content-Type header value, unchanged.
+     */
+    static String validateContentTypeForMultiPart(String contentType) {
+        checkContentTypeForMultiPart(
+            ObjectUtil.checkNotNull(contentType, "contentType"), true);
+        return contentType;
+    }
+
+    /**
+     * Determine if the given content type value is syntactically valid and well-formed.
+     * <p>
+     * The Content-Type value is valid if it is structured in the form of {@code type/subtype parameters}.
+     * See <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.1">RFC 9110 §8.3.1</a>,
+     * and <a href="https://www.rfc-editor.org/info/rfc2045/#section-5.1">RFC 2045 §5.1</a>.
+     * <p>
+     * This is used for multipart <em>decoding</em>, where
+     * <a href="https://www.rfc-editor.org/info/rfc2045/#section-5.2">RFC 2045 §5.2</a>
+     * recommends that syntactically invalid content type values be replaced with a default.
+     *
+     * @param contentType The Content-Type header value to check.
+     * @return {@code true} if the Content-Type header value is valid, otherwise {@code false}.
+     */
+    static boolean isContentTypeForMultiPartValid(String contentType) {
+        return contentType != null && checkContentTypeForMultiPart(contentType, false);
+    }
+
+    private static boolean checkContentTypeForMultiPart(String contentType, boolean throwIfInvalid) {
+        int index = validateValidHeaderValue(contentType);
+        if (index != -1) {
+            if (throwIfInvalid) {
+                throw new IllegalArgumentException(
+                    String.format("Illegal Content-Type character 0x%02x at index %d",
+                        (int) contentType.charAt(index), index));
+            }
+            return false;
+        }
+
+        int slash = contentType.indexOf('/');
+        int semicolon = contentType.indexOf(';');
+        if (slash == -1 ||
+            slash == 0 ||
+            (semicolon == -1 && slash == contentType.length() - 1) ||
+            (semicolon != -1 && slash + 1 >= semicolon)) {
+            if (throwIfInvalid) {
+                throw new IllegalArgumentException("Malformed content type value: " +
+                    "index of '/' is " + slash + " content type length " + contentType.length());
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private static int validateValidHeaderValue(CharSequence value) {
+        int length = value.length();
+        if (length == 0) {
+            return -1;
+        }
+        // Validate value to field-content rule.
+        //  field-content  = field-vchar [ 1*( SP / HTAB ) field-vchar ]
+        //  field-vchar    = VCHAR / obs-text
+        //  VCHAR          = %x21-7E ; visible (printing) characters
+        //  obs-text       = %x80-FF
+        //  SP             = %x20
+        //  HTAB           = %x09 ; horizontal tab
+        //  See: https://datatracker.ietf.org/doc/html/rfc7230#section-3.2
+        //  And: https://datatracker.ietf.org/doc/html/rfc5234#appendix-B.1
+        int b = value.charAt(0) & 0xFF;
+        if (b < 0x21 || b == 0x7F) {
+            return 0;
+        }
+        for (int i = 1; i < length; i++) {
+            b = value.charAt(i) & 0xFF;
+            if (b < 0x20 && b != 0x09 || b == 0x7F) {
+                return i;
+            }
+        }
+        return -1;
     }
 }

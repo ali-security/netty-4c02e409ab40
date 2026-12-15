@@ -214,7 +214,13 @@ public class HttpPostMultipartRequestDecoder implements InterfaceHttpPostRequest
         this.maxBufferedBytes = maxBufferedBytes;
         // Fill default values
 
-        setMultipart(this.request.headers().get(HttpHeaderNames.CONTENT_TYPE));
+        String contentTypeValue = this.request.headers().get(HttpHeaderNames.CONTENT_TYPE);
+        if (contentTypeValue == null || contentTypeValue.isEmpty()) {
+            // Content-Type must be present and cannot have an empty value, because it defines the data boundary value.
+            throw new ErrorDataDecoderException(
+                "No '" + HttpHeaderNames.CONTENT_TYPE + "' header present, or value is empty.");
+        }
+        setMultipart(contentTypeValue);
         if (request instanceof HttpContent) {
             // Offer automatically if the given request is als type of HttpContent
             // See #1089
@@ -792,6 +798,18 @@ public class HttpPostMultipartRequestDecoder implements InterfaceHttpPostRequest
                                 throw new ErrorDataDecoderException(e);
                             }
                             currentFieldAttributes.put(HttpHeaderValues.CHARSET, attribute);
+                        } else if (contents[i].contains("=")) {
+                            String name = contents[i].substring(0, contents[i].indexOf('='));
+                            String values = StringUtil.substringAfter(contents[i], '=');
+                            Attribute attribute;
+                            try {
+                                attribute = factory.createAttribute(request, cleanString(name), values);
+                            } catch (NullPointerException e) {
+                                throw new ErrorDataDecoderException(e);
+                            } catch (IllegalArgumentException e) {
+                                throw new ErrorDataDecoderException(e);
+                            }
+                            currentFieldAttributes.put(name, attribute);
                         } else {
                             Attribute attribute;
                             try {
@@ -935,7 +953,7 @@ public class HttpPostMultipartRequestDecoder implements InterfaceHttpPostRequest
                 }
                 currentFileUpload = factory.createFileUpload(request,
                         cleanString(nameAttribute.getValue()), cleanString(filenameAttribute.getValue()),
-                        contentType, mechanism.value(), localCharset,
+                        cleanMimeContentType(contentType), mechanism.value(), localCharset,
                         size);
             } catch (NullPointerException e) {
                 throw new ErrorDataDecoderException(e);
@@ -1459,6 +1477,21 @@ public class HttpPostMultipartRequestDecoder implements InterfaceHttpPostRequest
             }
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * The Content-Type values in part-headers are defined by RFC 2045, aka. MIME, which effectively means
+     * we use a default content type if the given content type is empty or malformed.
+     * @param contentType The Content-Type part header value.
+     * @return A cleaned up or replaced Content-Type header value that passes validation.
+     */
+    private static String cleanMimeContentType(String contentType) {
+        if (!FileUploadUtil.isContentTypeForMultiPartValid(contentType)) {
+            // RFC 2045 section 5.2 recommends falling back to a default content type,
+            // when a "syntactically invalid Content-Type header field is encountered".
+            return HttpPostBodyUtil.DEFAULT_BINARY_CONTENT_TYPE;
+        }
+        return contentType;
     }
 
     /**
