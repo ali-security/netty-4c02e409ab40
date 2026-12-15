@@ -257,11 +257,15 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         }
 
         switch (currentState) {
-        case SKIP_CONTROL_CHARS: {
-            if (!skipControlCharacters(buffer)) {
+        case SKIP_CONTROL_CHARS: try {
+            if (!skipControlCharacters(buffer, defaultStrictCRLFCheck)) {
                 return;
             }
             currentState = State.READ_INITIAL;
+            // fall-through
+        } catch (Exception e) {
+            out.add(invalidMessage(buffer, e));
+            return;
         }
         case READ_INITIAL: try {
             AppendableCharSequence line = lineParser.parse(buffer, defaultStrictCRLFCheck);
@@ -638,19 +642,33 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         return chunk;
     }
 
-    private static boolean skipControlCharacters(ByteBuf buffer) {
+    /**
+     * Skips the characters preceding the initial line.
+     * <p>
+     * When <em>strict line parsing</em> is enabled ({@code strictCRLFCheck != null}), only CR LF characters may
+     * precede the initial line, and any other ISO control character found before it is rejected.
+     * When <em>strict line parsing</em> is disabled, any ISO control and whitespace characters are ignored.
+     * <p>
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-2.2-6">RFC 9112 Section 2.2</a>.
+     */
+    private static boolean skipControlCharacters(ByteBuf buffer, Runnable strictCRLFCheck) {
         boolean skiped = false;
         final int wIdx = buffer.writerIndex();
         int rIdx = buffer.readerIndex();
         while (wIdx > rIdx) {
             int c = buffer.getUnsignedByte(rIdx++);
-            if (!Character.isISOControl(c) && !Character.isWhitespace(c)) {
+            if (strictCRLFCheck != null ? c != HttpConstants.CR && c != HttpConstants.LF
+                    : !Character.isISOControl(c) && !Character.isWhitespace(c)) {
                 rIdx--;
                 skiped = true;
                 break;
             }
         }
         buffer.readerIndex(rIdx);
+        if (skiped && strictCRLFCheck != null && Character.isISOControl(buffer.getUnsignedByte(rIdx))) {
+            // A non CR LF control character preceding the initial line.
+            strictCRLFCheck.run();
+        }
         return skiped;
     }
 
