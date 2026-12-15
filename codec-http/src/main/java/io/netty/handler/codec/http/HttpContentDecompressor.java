@@ -32,6 +32,7 @@ import io.netty.handler.codec.compression.ZlibWrapper;
 public class HttpContentDecompressor extends HttpContentDecoder {
 
     private final boolean strict;
+    private final int maxAllocation;
 
     /**
      * Create a new {@link HttpContentDecompressor} in non-strict mode.
@@ -47,22 +48,56 @@ public class HttpContentDecompressor extends HttpContentDecoder {
      *                  more lenient fashion.
      */
     public HttpContentDecompressor(boolean strict) {
+        this(strict, 0);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor} in non-strict mode.
+     *
+     * @param maxAllocation Maximum number of decompressed bytes allowed for the content of a single
+     *                      {@link HttpMessage}, regardless of the content encoding. Must be &gt;= 0.
+     *                      If zero, maximum size is not limited.
+     */
+    public HttpContentDecompressor(int maxAllocation) {
+        this(false, maxAllocation);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor}.
+     *
+     * @param strict    if {@code true} use strict handling of deflate if used, otherwise handle it in a
+     *                  more lenient fashion.
+     * @param maxAllocation Maximum number of decompressed bytes allowed for the content of a single
+     *                      {@link HttpMessage}, regardless of the content encoding. Must be &gt;= 0.
+     *                      If zero, maximum size is not limited. Once exceeded, a
+     *                      {@link io.netty.handler.codec.compression.DecompressionException} is raised
+     *                      and the remaining content of that message is discarded.
+     */
+    public HttpContentDecompressor(boolean strict, int maxAllocation) {
+        if (maxAllocation < 0) {
+            throw new IllegalArgumentException("maxAllocation: " + maxAllocation + " (expected >= 0)");
+        }
         this.strict = strict;
+        this.maxAllocation = maxAllocation;
     }
 
     @Override
     protected EmbeddedChannel newContentDecoder(String contentEncoding) throws Exception {
+        // Every decoder is followed by a guard that caps the cumulative decompressed output of the
+        // message at maxAllocation, so a decompression bomb cannot bypass the limit (CVE-2026-42587).
         if (GZIP.contentEqualsIgnoreCase(contentEncoding) ||
             X_GZIP.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(ZlibWrapper.GZIP));
+                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(ZlibWrapper.GZIP),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
         if (DEFLATE.contentEqualsIgnoreCase(contentEncoding) ||
             X_DEFLATE.contentEqualsIgnoreCase(contentEncoding)) {
             final ZlibWrapper wrapper = strict ? ZlibWrapper.ZLIB : ZlibWrapper.ZLIB_OR_NONE;
             // To be strict, 'deflate' means ZLIB, but some servers were not implemented correctly.
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(wrapper));
+                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(wrapper),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         // 'identity' or unsupported
