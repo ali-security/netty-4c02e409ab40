@@ -36,6 +36,68 @@ import static org.junit.Assert.fail;
 public class HttpUtilTest {
 
     @Test
+    public void requestLineTokenValidationMustRejectInvalidTokens() throws Exception {
+        String[] tokens = {
+                "http://localhost/\r\n",
+                "/r\r\n?q=1",
+                "http://localhost/\r\n?q=1",
+                "/r\r\n/?q=1",
+                "http://localhost/\r\n/?q=1",
+                "/r\r\n",
+                "http://localhost/ HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "/r HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "GET ",
+                " GET",
+                "HTTP/ 1.1",
+                "HTTP/\r0.9",
+                "HTTP/\n1.1",
+                "/a\tHTTP/1.0",
+                "/admin\u0000/public",
+                "/a\u000Bb",
+                "/a\fb",
+                "/a\u001Bb",
+                "/a\u007Fb",
+        };
+        for (String token : tokens) {
+            assertFalse(token, HttpUtil.isEncodingSafeStartLineToken(token));
+        }
+    }
+
+    @Test
+    public void requestLineTokenValidationMustAcceptValidTokens() {
+        assertTrue(HttpUtil.isEncodingSafeStartLineToken("/path/to/resource?q=1&r=2"));
+        assertTrue(HttpUtil.isEncodingSafeStartLineToken("http://localhost/\u00e9"));
+        assertTrue(HttpUtil.isEncodingSafeStartLineToken(""));
+    }
+
+    @Test
+    public void requestLineTokenValidationMustRejectAllControlCharactersSpaceAndDel() {
+        for (char c = 0; c <= 0x20; c++) {
+            assertFalse("0x" + Integer.toHexString(c), HttpUtil.isEncodingSafeStartLineToken("/a" + c + "b"));
+        }
+        assertFalse(HttpUtil.isEncodingSafeStartLineToken("/a\u007Fb"));
+    }
+
+    @Test
+    public void defaultHttpRequestMustRejectControlCharactersInUri() {
+        String[] ctls = { "\t", "\u0000", "\u000B", "\f", "\u001B", "\u007F" };
+        for (String ctl : ctls) {
+            try {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                fail("DefaultHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+            try {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                fail("DefaultFullHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+        }
+    }
+
+    @Test
     public void testRemoveTransferEncodingIgnoreCase() {
         HttpMessage message = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
         message.headers().set(HttpHeaderNames.TRANSFER_ENCODING, "Chunked");

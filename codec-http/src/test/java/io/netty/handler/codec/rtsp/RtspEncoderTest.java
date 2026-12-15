@@ -16,6 +16,8 @@
 package io.netty.handler.codec.rtsp;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
@@ -27,6 +29,7 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.util.CharsetUtil;
+import io.netty.util.ReferenceCountUtil;
 
 import org.junit.Test;
 
@@ -169,5 +172,58 @@ public class RtspEncoderTest {
         String actual = buf.toString(CharsetUtil.UTF_8);
         buf.release();
         assertEquals(expected, actual);
+    }
+
+    /**
+     * A request URI changed via {@link HttpRequest#setUri(String)} must not be able to smuggle additional
+     * RTSP requests into the encoded output.
+     */
+    @Test
+    public void testSetUriMustNotInjectAdditionalRequests() {
+        HttpRequest request = new DefaultHttpRequest(RtspVersions.RTSP_1_0, RtspMethods.OPTIONS,
+                "rtsp://172.10.20.30:554/safe");
+        request.headers().add(RtspHeaderNames.CSEQ, "1");
+
+        String injected = "rtsp://172.10.20.30:554/safe RTSP/1.0\r\n"
+                + "cseq: 1\r\n"
+                + "\r\n"
+                + "DESCRIBE rtsp://172.10.20.30:554/internal RTSP/1.0\r\n"
+                + "cseq: 2\r\n"
+                + "\r\n"
+                + "OPTIONS rtsp://172.10.20.30:554/tail";
+        try {
+            request.setUri(injected);
+            fail("Expected IllegalArgumentException for URI: " + injected);
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+        assertEquals("rtsp://172.10.20.30:554/safe", request.uri());
+
+        EmbeddedChannel encoder = new EmbeddedChannel(new RtspEncoder());
+        assertTrue(encoder.writeOutbound(request));
+        EmbeddedChannel decoder = new EmbeddedChannel(new RtspDecoder());
+        for (;;) {
+            ByteBuf buf = encoder.readOutbound();
+            if (buf == null) {
+                break;
+            }
+            decoder.writeInbound(buf);
+        }
+
+        int requests = 0;
+        for (;;) {
+            Object msg = decoder.readInbound();
+            if (msg == null) {
+                break;
+            }
+            if (msg instanceof HttpRequest) {
+                requests++;
+                assertEquals("rtsp://172.10.20.30:554/safe", ((HttpRequest) msg).uri());
+            }
+            ReferenceCountUtil.release(msg);
+        }
+        assertEquals(1, requests);
+        encoder.finishAndReleaseAll();
+        decoder.finishAndReleaseAll();
     }
 }
