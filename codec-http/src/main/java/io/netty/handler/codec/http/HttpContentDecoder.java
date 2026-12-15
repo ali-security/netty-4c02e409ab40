@@ -17,6 +17,7 @@ package io.netty.handler.codec.http;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.CodecException;
 import io.netty.handler.codec.MessageToMessageDecoder;
@@ -46,10 +47,13 @@ import java.util.List;
 public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObject> {
 
     static final String IDENTITY = HttpHeaderValues.IDENTITY.toString();
+    // Bounds each inflate step: deflate expands at most ~1032:1, so one slice yields at most ~1 MiB.
+    private static final int MAX_DECODER_INPUT_SLICE = 1024;
 
     protected ChannelHandlerContext ctx;
     private EmbeddedChannel decoder;
     private boolean continueResponse;
+    private ByteBufForwarder forwarder;
 
     @Override
     protected void decode(ChannelHandlerContext ctx, HttpObject msg, List<Object> out) throws Exception {
@@ -59,7 +63,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 continueResponse = true;
             }
             // 100-continue response must be passed through.
-            out.add(ReferenceCountUtil.retain(msg));
+            ctx.fireChannelRead(ReferenceCountUtil.retain(msg));
             return;
         }
 
@@ -68,7 +72,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 continueResponse = false;
             }
             // 100-continue response must be passed through.
-            out.add(ReferenceCountUtil.retain(msg));
+            ctx.fireChannelRead(ReferenceCountUtil.retain(msg));
             return;
         }
 
@@ -90,9 +94,10 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 if (message instanceof HttpContent) {
                     ((HttpContent) message).retain();
                 }
-                out.add(message);
+                ctx.fireChannelRead(message);
                 return;
             }
+            decoder.pipeline().addLast(forwarder);
 
             // Remove content-length header:
             // the correct value can be set only after all chunks are processed/decoded.
@@ -133,39 +138,49 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 }
                 copy.headers().set(message.headers());
                 copy.setDecoderResult(message.decoderResult());
-                out.add(copy);
+                ctx.fireChannelRead(copy);
             } else {
-                out.add(message);
+                ctx.fireChannelRead(message);
             }
         }
 
         if (msg instanceof HttpContent) {
             final HttpContent c = (HttpContent) msg;
             if (decoder == null) {
-                out.add(c.retain());
+                ctx.fireChannelRead(c.retain());
             } else {
-                decodeContent(c, out);
+                decodeContent(c.content());
+
+                if (c instanceof LastHttpContent && decoder != null) {
+                    boolean notEmpty = decoder.finish();
+                    decoder = null;
+                    assert !notEmpty;
+                    LastHttpContent last = (LastHttpContent) c;
+                    // Generate an additional chunk if the decoder produced
+                    // the last product on closure,
+                    HttpHeaders headers = last.trailingHeaders();
+                    if (headers.isEmpty()) {
+                        ctx.fireChannelRead(LastHttpContent.EMPTY_LAST_CONTENT);
+                    } else {
+                        ctx.fireChannelRead(new ComposedLastHttpContent(headers));
+                    }
+                }
             }
         }
     }
 
-    private void decodeContent(HttpContent c, List<Object> out) {
-        ByteBuf content = c.content();
-
-        decode(content, out);
-
-        if (c instanceof LastHttpContent) {
-            finishDecode(out);
-
-            LastHttpContent last = (LastHttpContent) c;
-            // Generate an additional chunk if the decoder produced
-            // the last product on closure,
-            HttpHeaders headers = last.trailingHeaders();
-            if (headers.isEmpty()) {
-                out.add(LastHttpContent.EMPTY_LAST_CONTENT);
-            } else {
-                out.add(new ComposedLastHttpContent(headers));
-            }
+    /**
+     * The zlib decoders inflate a whole input buffer into one output buffer, so feed them bounded slices:
+     * {@link ByteBufForwarder} then passes each slice's output on before the next one is inflated.
+     */
+    private void decodeContent(ByteBuf content) {
+        int index = content.readerIndex();
+        final int end = content.writerIndex();
+        while (index < end && decoder != null) {
+            int length = Math.min(end - index, MAX_DECODER_INPUT_SLICE);
+            // retainedSlice as the decoder will call release after its written to the channel
+            decoder.writeInbound(content.retainedSlice(index, length));
+            index += length;
         }
     }
 
@@ -208,6 +223,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
     @Override
     public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
         this.ctx = ctx;
+        forwarder = new ByteBufForwarder(ctx);
         super.handlerAdded(ctx);
     }
 
@@ -229,30 +245,29 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
         }
     }
 
-    private void decode(ByteBuf in, List<Object> out) {
-        // call retain here as it will call release after its written to the channel
-        decoder.writeInbound(in.retain());
-        fetchDecoderOutput(out);
-    }
+    private final class ByteBufForwarder extends ChannelInboundHandlerAdapter {
 
-    private void finishDecode(List<Object> out) {
-        if (decoder.finish()) {
-            fetchDecoderOutput(out);
+        private final ChannelHandlerContext targetCtx;
+
+        ByteBufForwarder(ChannelHandlerContext targetCtx) {
+            this.targetCtx = targetCtx;
         }
-        decoder = null;
-    }
 
-    private void fetchDecoderOutput(List<Object> out) {
-        for (;;) {
-            ByteBuf buf = decoder.readInbound();
-            if (buf == null) {
-                break;
-            }
+        @Override
+        public boolean isSharable() {
+            // We need to mark the handler as sharable as we will add it to every EmbeddedChannel that is
+            // generated.
+            return true;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ByteBuf buf = (ByteBuf) msg;
             if (!buf.isReadable()) {
                 buf.release();
-                continue;
+                return;
             }
-            out.add(new DefaultHttpContent(buf));
+            targetCtx.fireChannelRead(new DefaultHttpContent(buf));
         }
     }
 }
