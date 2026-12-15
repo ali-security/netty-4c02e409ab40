@@ -67,6 +67,37 @@ public class HttpRequestDecoderTest {
     }
 
     @Test
+    public void testNulInInitialLine() {
+        testInvalidHeaders0("GET / HTTP/1.1\u0000\r\nHost: whatever\r\n\r\n");
+    }
+
+    @Test
+    public void testTrailingControlOrWhitespaceInRequestLineIsRejected() {
+        for (char c : new char[] { 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x1f, '\t', ' ' }) {
+            EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+            assertTrue(channel.writeInbound(Unpooled.copiedBuffer(
+                    "GET / HTTP/1.1" + c + "\r\nHost: localhost\r\n\r\n", CharsetUtil.ISO_8859_1)));
+            HttpRequest request = channel.readInbound();
+            assertTrue(request.decoderResult().isFailure());
+            assertTrue(request.decoderResult().cause() instanceof IllegalArgumentException);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testControlCharBeforeVersionIsRejected() {
+        for (char c = 0x1c; c <= 0x1f; c++) {
+            EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+            assertTrue(channel.writeInbound(Unpooled.copiedBuffer(
+                    "GET / " + c + "HTTP/1.1\r\nHost: localhost\r\n\r\n", CharsetUtil.ISO_8859_1)));
+            HttpRequest request = channel.readInbound();
+            assertTrue(request.decoderResult().isFailure());
+            assertTrue(request.decoderResult().cause() instanceof IllegalArgumentException);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     public void testDecodeWholeRequestAtOnceCRLFDelimiters() {
         testDecodeWholeRequestAtOnce(CONTENT_CRLF_DELIMITERS);
     }
@@ -894,6 +925,27 @@ public class HttpRequestDecoderTest {
         HttpRequest request = channel.readInbound();
         assertTrue(request.decoderResult().isFailure());
         assertTrue(request.decoderResult().cause() instanceof IllegalArgumentException);
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNulInVersionTokenIsRejected() {
+        // A NUL right before the version token must be rejected.
+        testInvalidHeaders0("GET / " + (char) 0 + "HTTP/1.1\r\nHost: whatever\r\n\r\n");
+    }
+
+    @Test
+    public void testNormalRequestStillDecodes() {
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                CharsetUtil.US_ASCII)));
+        HttpRequest req = channel.readInbound();
+        assertNotNull(req);
+        assertTrue(req.decoderResult().isSuccess());
+        assertEquals(HttpVersion.HTTP_1_1, req.protocolVersion());
+        LastHttpContent last = channel.readInbound();
+        assertNotNull(last);
+        last.release();
         assertFalse(channel.finish());
     }
 }

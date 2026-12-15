@@ -57,8 +57,6 @@ public class HttpVersion implements Comparable<HttpVersion> {
             throw new NullPointerException("text");
         }
 
-        text = text.trim();
-
         if (text.isEmpty()) {
             throw new IllegalArgumentException("text is empty (possibly HTTP/0.9)");
         }
@@ -111,13 +109,14 @@ public class HttpVersion implements Comparable<HttpVersion> {
             throw new NullPointerException("text");
         }
 
-        text = text.trim().toUpperCase();
+        // Control characters or whitespace at the token boundary must fail the checks below.
+        text = text.toUpperCase();
         if (text.isEmpty()) {
             throw new IllegalArgumentException("empty text");
         }
 
         Matcher m = VERSION_PATTERN.matcher(text);
-        if (!m.matches()) {
+        if (!m.matches() || hasControlOrWhitespace(m.group(1))) {
             throw new IllegalArgumentException("invalid version format: " + text);
         }
 
@@ -127,6 +126,16 @@ public class HttpVersion implements Comparable<HttpVersion> {
         this.text = protocolName + '/' + majorVersion + '.' + minorVersion;
         this.keepAliveDefault = keepAliveDefault;
         bytes = null;
+    }
+
+    private static boolean hasControlOrWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isISOControl(c) || Character.isWhitespace(c)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -153,16 +162,13 @@ public class HttpVersion implements Comparable<HttpVersion> {
             throw new NullPointerException("protocolName");
         }
 
-        protocolName = protocolName.trim().toUpperCase();
+        protocolName = protocolName.toUpperCase();
         if (protocolName.isEmpty()) {
             throw new IllegalArgumentException("empty protocolName");
         }
 
-        for (int i = 0; i < protocolName.length(); i ++) {
-            if (Character.isISOControl(protocolName.charAt(i)) ||
-                    Character.isWhitespace(protocolName.charAt(i))) {
-                throw new IllegalArgumentException("invalid character in protocolName");
-            }
+        if (hasControlOrWhitespace(protocolName)) {
+            throw new IllegalArgumentException("invalid character in protocolName");
         }
 
         if (majorVersion < 0) {

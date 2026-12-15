@@ -16,13 +16,17 @@
 package io.netty.handler.codec.rtsp;
 
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.util.CharsetUtil;
+import io.netty.util.ReferenceCountUtil;
 
 import org.junit.Test;
 
@@ -69,5 +73,41 @@ public class RtspDecoderTest {
         assertNotNull(res2);
         assertTrue(res2 instanceof FullHttpResponse);
         ((FullHttpResponse) res2).release();
+    }
+
+    @Test
+    public void testNulBeforeVersionIsRejected() {
+        EmbeddedChannel ch = new EmbeddedChannel(new RtspDecoder());
+        assertTrue(ch.writeInbound(Unpooled.copiedBuffer(
+                "OPTIONS * " + (char) 0 + "RTSP/1.0\r\nCSeq: 1\r\n\r\n", CharsetUtil.ISO_8859_1)));
+        HttpObject res = ch.readInbound();
+        assertNotNull(res);
+        assertTrue(res.decoderResult().isFailure());
+        assertTrue(res.decoderResult().cause() instanceof IllegalArgumentException);
+        ReferenceCountUtil.release(res);
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
+    public void testRtspVersionWithControlOrWhitespaceIsRejected() {
+        String[] versions = {
+                (char) 0 + "RTSP/1.0",
+                "RTSP/1.0" + (char) 0,
+                "\rRTSP/1.0",
+                "\nRTSP/1.0",
+                " RTSP/1.0",
+                "RTSP/1.0 ",
+                ""
+        };
+        for (String version : versions) {
+            try {
+                RtspVersions.valueOf(version);
+                fail("Expected IllegalArgumentException for: " + version);
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+        }
+        assertSame(RtspVersions.RTSP_1_0, RtspVersions.valueOf("RTSP/1.0"));
+        assertSame(RtspVersions.RTSP_1_0, RtspVersions.valueOf("rtsp/1.0"));
     }
 }

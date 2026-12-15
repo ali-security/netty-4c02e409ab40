@@ -892,7 +892,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         return Integer.parseInt(hex, 16);
     }
 
-    private static String[] splitInitialLine(AppendableCharSequence sb) {
+    private String[] splitInitialLine(AppendableCharSequence sb) {
         int aStart;
         int aEnd;
         int bStart;
@@ -900,13 +900,28 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         int cStart;
         int cEnd;
 
-        aStart = findNonWhitespace(sb, 0, false);
-        aEnd = findWhitespace(sb, aStart);
+        if (sb.length() > 0) {
+            char lastChar = sb.charAtUnsafe(sb.length() - 1);
+            if (isControlOrWhitespaceAsciiChar(lastChar)) {
+                if (isDecodingRequest() || !isOWS(lastChar)) {
+                    // There should no extra control or whitespace char in case of a request.
+                    // In case of a response there might be a SP if there is no reason-phrase given.
+                    // See
+                    //  - https://datatracker.ietf.org/doc/html/rfc2616#section-5.1
+                    //  - https://datatracker.ietf.org/doc/html/rfc9112#name-status-line
+                    throw new IllegalArgumentException(
+                            "Illegal character in request line: 0x" + Integer.toHexString(lastChar));
+                }
+            }
+        }
 
-        bStart = findNonWhitespace(sb, aEnd, false);
-        bEnd = findWhitespace(sb, bStart);
+        aStart = findNonSPLenient(sb, 0);
+        aEnd = findSPLenient(sb, aStart);
 
-        cStart = findNonWhitespace(sb, bEnd, false);
+        bStart = findNonSPLenient(sb, aEnd);
+        bEnd = findSPLenient(sb, bStart);
+
+        cStart = findNonSPLenient(sb, bEnd);
         cEnd = findEndOfString(sb);
 
         return new String[] {
@@ -981,17 +996,42 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         return sb.length();
     }
 
+    private static boolean isControlOrWhitespaceAsciiChar(char c) {
+        return c < 0x80 && (Character.isISOControl(c) || Character.isWhitespace(c));
+    }
+
     private static boolean isOWS(char ch) {
         return ch == ' ' || ch == (char) 0x09;
     }
 
-    private static int findWhitespace(AppendableCharSequence sb, int offset) {
+    private static int findNonSPLenient(AppendableCharSequence sb, int offset) {
         for (int result = offset; result < sb.length(); ++result) {
-            if (Character.isWhitespace(sb.charAtUnsafe(result))) {
+            char c = sb.charAtUnsafe(result);
+            // See https://tools.ietf.org/html/rfc7230#section-3.5
+            if (isSPLenient(c)) {
+                continue;
+            }
+            if (Character.isWhitespace(c)) {
+                // Any other whitespace delimiter is invalid
+                throw new IllegalArgumentException("Invalid separator");
+            }
+            return result;
+        }
+        return sb.length();
+    }
+
+    private static int findSPLenient(AppendableCharSequence sb, int offset) {
+        for (int result = offset; result < sb.length(); ++result) {
+            if (isSPLenient(sb.charAtUnsafe(result))) {
                 return result;
             }
         }
         return sb.length();
+    }
+
+    private static boolean isSPLenient(char c) {
+        // See https://tools.ietf.org/html/rfc7230#section-3.5
+        return c == ' ' || c == (char) 0x09 || c == (char) 0x0B || c == (char) 0x0C || c == (char) 0x0D;
     }
 
     private static int findEndOfString(AppendableCharSequence sb) {

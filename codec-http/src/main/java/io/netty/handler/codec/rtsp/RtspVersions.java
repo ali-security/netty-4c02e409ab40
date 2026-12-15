@@ -38,7 +38,10 @@ public final class RtspVersions {
             throw new NullPointerException("text");
         }
 
-        text = text.trim().toUpperCase();
+        if (text.isEmpty()) {
+            throw new IllegalArgumentException("text must not be empty");
+        }
+        text = text.toUpperCase();
         if ("RTSP/1.0".equals(text)) {
             return RTSP_1_0;
         }
