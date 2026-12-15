@@ -15,6 +15,7 @@
  */
 package io.netty.handler.codec.rtsp;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -25,6 +26,7 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpRequest;
 import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
 
@@ -109,5 +111,22 @@ public class RtspDecoderTest {
         }
         assertSame(RtspVersions.RTSP_1_0, RtspVersions.valueOf("RTSP/1.0"));
         assertSame(RtspVersions.RTSP_1_0, RtspVersions.valueOf("rtsp/1.0"));
+    }
+
+    @Test
+    public void testRejectsTrailingNulInMethodName() {
+        byte[] data = ("PLAY\u0000 rtsp://172.20.184.218:554/stream RTSP/1.0\r\n"
+            + "CSeq: 1\r\n\r\n")
+            .getBytes(CharsetUtil.ISO_8859_1);
+
+        EmbeddedChannel ch = new EmbeddedChannel(new RtspDecoder());
+        ch.writeInbound(Unpooled.wrappedBuffer(data));
+
+        HttpObject res = ch.readInbound();
+        assertNotNull(res);
+        assertTrue(res instanceof HttpRequest);
+        assertFalse(((HttpRequest) res).decoderResult().isSuccess());
+
+        ch.finishAndReleaseAll();
     }
 }

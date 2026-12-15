@@ -121,7 +121,7 @@ public final class RtspMethods {
             throw new NullPointerException("name");
         }
 
-        name = name.trim().toUpperCase();
+        name = name.toUpperCase();
         if (name.isEmpty()) {
             throw new IllegalArgumentException("empty name");
         }

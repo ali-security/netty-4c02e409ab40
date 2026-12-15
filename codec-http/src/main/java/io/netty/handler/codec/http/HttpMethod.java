@@ -120,7 +120,7 @@ public class HttpMethod implements Comparable<HttpMethod> {
      * <a href="http://en.wikipedia.org/wiki/Internet_Content_Adaptation_Protocol">ICAP</a>
      */
     public HttpMethod(String name) {
-        name = checkNotNull(name, "name").trim();
+        checkNotNull(name, "name");
         if (name.isEmpty()) {
             throw new IllegalArgumentException("empty name");
         }
